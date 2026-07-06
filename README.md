@@ -39,17 +39,31 @@ User input (city, occasion, gender)
 
 ## 🚀 Setup & Run
 
-### 1. Create and activate conda environment
+### 1. Create and activate a Python environment with uv
 
 ```bash
-conda create -n fashion-langchain python=3.10
-conda activate fashion-langchain
+uv venv .venv
+source .venv/bin/activate
+```
+
+If you are running this from WSL on a Windows-mounted folder, use a Linux-native environment path to avoid virtualenv issues:
+
+```bash
+export UV_PROJECT_ENVIRONMENT=/home/mohamed/.cache/uv/hm-fashion-advisor
+uv sync
+```
+
+If you are using Windows PowerShell, use:
+
+```powershell
+uv venv .venv
+.\.venv\Scripts\Activate.ps1
 ```
 
 ### 2. Install dependencies
 
 ```bash
-pip install -r requirements.txt
+uv sync
 ```
 
 ### 3. Place your data file
@@ -68,7 +82,7 @@ Make sure `ready_file.json` is in the project folder. Expected format:
 ### 4. Ingest data into ChromaDB (run once)
 
 ```bash
-python ingest.py
+uv run python ingest.py
 ```
 
 This creates the `chroma_db/` folder. Re-run only if your product data changes.
@@ -76,7 +90,7 @@ This creates the `chroma_db/` folder. Re-run only if your product data changes.
 ### 5. Launch the app
 
 ```bash
-streamlit run app2.py
+uv run streamlit run app2.py
 ```
 
 ---
@@ -115,7 +129,7 @@ When Langfuse keys are provided, every generation is traced with:
 To verify your keys work before running the app:
 
 ```bash
-python test_langfuse.py
+uv run python test_langfuse.py
 ```
 
 ---
@@ -126,13 +140,13 @@ Test each API independently before running the full app:
 
 ```bash
 # Test OpenWeatherMap key
-python test_weather.py
+uv run python test_weather.py
 
 # Test Groq / Gemini LLM key
-python test_llm.py
+uv run python test_llm.py
 
 # Test Langfuse connection and trace delivery
-python test_langfuse.py
+uv run python test_langfuse.py
 ```
 
 ---
@@ -147,8 +161,8 @@ python test_langfuse.py
 ### Render
 1. Push to GitHub
 2. New Web Service on [render.com](https://render.com)
-3. Build command: `pip install -r requirements.txt && python ingest.py`
-4. Start command: `streamlit run app2.py --server.port $PORT --server.address 0.0.0.0`
+3. Build command: `uv sync && uv run python ingest.py`
+4. Start command: `uv run streamlit run app2.py --server.port $PORT --server.address 0.0.0.0`
 5. Add env vars for your API keys
 
 ---

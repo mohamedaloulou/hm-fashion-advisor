@@ -1,89 +1,102 @@
 """
 ingest.py  —  One-time ingestion script
-Reads read_file.json → builds LangChain Documents → stores in ChromaDB.
+Reads ready_file.json → embeds text → upserts vectors to Pinecone.
 
 Run once before starting the Streamlit app:
     python ingest.py
 """
 
 import json
+import os
 from pathlib import Path
 
-from langchain_community.vectorstores import Chroma
-from langchain_community.embeddings import HuggingFaceEmbeddings
-from langchain_core.documents import Document
+from dotenv import load_dotenv
+from pinecone import Pinecone
+from sentence_transformers import SentenceTransformer
 
-# ── Config (must match app.py) ─────────────────────────────────────────────────
-JSON_PATH       = "./ready_file.json"
-CHROMA_PATH     = "./chroma_db"
-COLLECTION_NAME = "hm_products"
-EMBEDDING_MODEL = "all-MiniLM-L6-v2"
-BATCH_SIZE      = 500   # tune down if you hit memory limits
+os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+load_dotenv()
+
+# ── Config (must match app2.py) ───────────────────────────────────────────────
+JSON_PATH         = os.getenv("JSON_PATH", "./ready_file.json")
+PINECONE_INDEX    = os.getenv("PINECONE_INDEX", "hm-products")
+PINECONE_NAMESPACE = os.getenv("PINECONE_NAMESPACE", "products")
+EMBEDDING_MODEL   = os.getenv("EMBEDDING_MODEL", "sentence-transformers/paraphrase-MiniLM-L3-v2")
+EMBEDDING_DEVICE  = os.getenv("EMBEDDING_DEVICE", "cpu")
+BATCH_SIZE        = int(os.getenv("BATCH_SIZE", "32"))
 
 
-def load_documents(json_path: str) -> list[Document]:
-    """
-    Convert each row in read_file.json into a LangChain Document.
-
-    Your JSON structure:
-      [
-        {
-          "text": "Product: Strap top. Type: ...",   ← becomes page_content
-          "metadata": { "prod_name": ..., ... }       ← becomes metadata
-        },
-        ...
-      ]
-
-    LangChain Document = page_content (str) + metadata (dict).
-    This is the native unit for every LangChain vectorstore operation.
-    """
+def load_documents(json_path: str) -> list[dict]:
     raw = json.loads(Path(json_path).read_text(encoding="utf-8"))
     docs = []
     for row in raw:
         docs.append(
-            Document(
-                page_content=row["text"],
-                metadata=row.get("metadata", {}),
-            )
+            {
+                "text": row.get("text", ""),
+                "metadata": row.get("metadata", {}),
+            }
         )
     print(f"✅ Loaded {len(docs)} documents from {json_path}")
     return docs
 
 
-def ingest(docs: list[Document]) -> None:
-    """
-    Embed and store documents in ChromaDB via LangChain.
+def get_embedding_model() -> SentenceTransformer:
+    return SentenceTransformer(EMBEDDING_MODEL, device=EMBEDDING_DEVICE)
 
-    LangChain handles:
-      - Calling the embedding model in batches
-      - Creating / opening the ChromaDB collection
-      - Persisting to disk at CHROMA_PATH
 
-    Equivalent of the old manual chromadb.PersistentClient().get_or_create_collection()
-    + collection.add(documents=..., embeddings=..., metadatas=...) workflow.
-    """
+def get_pinecone_client() -> Pinecone:
+    api_key = os.getenv("PINECONE_API_KEY")
+    if not api_key:
+        raise RuntimeError("PINECONE_API_KEY is not set")
+    return Pinecone(api_key=api_key)
+
+
+def get_index():
+    client = get_pinecone_client()
+    return client.Index(PINECONE_INDEX)
+
+
+def ingest(docs: list[dict]) -> None:
     print(f"⏳ Loading embedding model: {EMBEDDING_MODEL}")
-    embeddings = HuggingFaceEmbeddings(model_name=EMBEDDING_MODEL)
+    model = get_embedding_model()
 
-    print(f"⏳ Ingesting into ChromaDB at {CHROMA_PATH} ...")
+    print(f"⏳ Upserting into Pinecone index '{PINECONE_INDEX}' ...")
+    index = get_index()
 
-    # Process in batches to avoid OOM on large datasets
-    for i in range(0, len(docs), BATCH_SIZE):
-        batch = docs[i : i + BATCH_SIZE]
-        if i == 0:
-            # First batch: create the collection
-            vectorstore = Chroma.from_documents(
-                documents=batch,
-                embedding=embeddings,
-                collection_name=COLLECTION_NAME,
-                persist_directory=CHROMA_PATH,
+    for start in range(0, len(docs), BATCH_SIZE):
+        batch = docs[start : start + BATCH_SIZE]
+        payloads = [(doc, (doc.get("text", "") or "").strip()) for doc in batch]
+        payloads = [(doc, text) for doc, text in payloads if text]
+        if not payloads:
+            continue
+
+        texts = [text for _, text in payloads]
+        embeddings = model.encode(
+            texts,
+            batch_size=min(16, len(texts)),
+            convert_to_numpy=True,
+            normalize_embeddings=False,
+            show_progress_bar=False,
+        )
+
+        vectors = []
+        for offset, ((doc, text), embedding) in enumerate(zip(payloads, embeddings)):
+            metadata = dict(doc.get("metadata", {}) or {})
+            metadata["text"] = text
+            vectors.append(
+                {
+                    "id": str(start + offset),
+                    "values": embedding.tolist(),
+                    "metadata": metadata,
+                }
             )
-        else:
-            # Subsequent batches: add to existing collection
-            vectorstore.add_documents(batch)
-        print(f"   → Ingested {min(i + BATCH_SIZE, len(docs))} / {len(docs)}")
 
-    print(f"✅ Done! Collection '{COLLECTION_NAME}' ready in {CHROMA_PATH}")
+        if vectors:
+            index.upsert(vectors=vectors, namespace=PINECONE_NAMESPACE)
+
+        print(f"   → Upserted {min(start + BATCH_SIZE, len(docs))} / {len(docs)}")
+
+    print(f"✅ Done! Vectors are in Pinecone index '{PINECONE_INDEX}'")
 
 
 if __name__ == "__main__":

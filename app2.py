@@ -3,7 +3,7 @@ app.py  —  H&M AI Fashion Advisor
 Streamlit app that combines:
   - Live weather         (OpenWeatherMap API)
   - Google Trends        (pytrends)
-  - RAG over H&M inventory (LangChain + ChromaDB + HuggingFace Embeddings)
+  - RAG over H&M inventory (Pinecone + sentence-transformers)
   - Layout guide generation (Groq API — free, CPU-friendly)
   - LLM Monitoring       (Langfuse — optional)
 """
@@ -16,17 +16,19 @@ from pytrends.request import TrendReq
 from groq import Groq
 from langfuse import Langfuse
 from langfuse.decorators import langfuse_context, observe
+from dotenv import load_dotenv
+from pinecone import Pinecone
+from sentence_transformers import SentenceTransformer
 
-# ── LangChain imports ──────────────────────────────────────────────────────────
-from langchain_community.vectorstores import Chroma
-from langchain_community.embeddings import HuggingFaceEmbeddings
-from langchain_core.documents import Document
+os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+load_dotenv()
 
 # ── Constants ──────────────────────────────────────────────────────────────────
-CHROMA_PATH     = "./chroma_db"
-COLLECTION_NAME = "hm_products"
-TOP_K           = 8
-EMBEDDING_MODEL = "all-MiniLM-L6-v2"
+TOP_K           = int(os.getenv("TOP_K", "4"))
+EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "sentence-transformers/paraphrase-MiniLM-L3-v2")
+EMBEDDING_DEVICE = os.getenv("EMBEDDING_DEVICE", "cpu")
+PINECONE_INDEX  = os.getenv("PINECONE_INDEX", "hm-products")
+PINECONE_NAMESPACE = os.getenv("PINECONE_NAMESPACE", "products")
 GROQ_MODEL      = "llama-3.1-8b-instant"
 
 # ── Page config ────────────────────────────────────────────────────────────────
@@ -90,18 +92,47 @@ def get_groq_client(api_key: str) -> Groq:
 
 # ── Cached resources ───────────────────────────────────────────────────────────
 @st.cache_resource
-def get_vectorstore() -> Chroma:
-    embeddings = HuggingFaceEmbeddings(model_name=EMBEDDING_MODEL)
-    return Chroma(
-        collection_name=COLLECTION_NAME,
-        persist_directory=CHROMA_PATH,
-        embedding_function=embeddings,
-    )
+def get_embedding_model() -> SentenceTransformer:
+    return SentenceTransformer(EMBEDDING_MODEL, device=EMBEDDING_DEVICE)
 
 
 @st.cache_resource
-def get_retriever(_vectorstore: Chroma):
-    return _vectorstore.as_retriever(search_kwargs={"k": TOP_K})
+def get_pinecone_client() -> Pinecone:
+    api_key = os.getenv("PINECONE_API_KEY")
+    if not api_key:
+        raise RuntimeError("PINECONE_API_KEY is not set")
+    return Pinecone(api_key=api_key)
+
+
+@st.cache_resource
+def get_index():
+    client = get_pinecone_client()
+    return client.Index(PINECONE_INDEX)
+
+
+def search_pinecone(query: str) -> list[dict]:
+    model = get_embedding_model()
+    query_vector = model.encode(
+        query,
+        convert_to_numpy=True,
+        normalize_embeddings=False,
+        batch_size=1,
+        show_progress_bar=False,
+    ).tolist()
+    index = get_index()
+    response = index.query(
+        vector=query_vector,
+        top_k=TOP_K,
+        namespace=PINECONE_NAMESPACE,
+        include_metadata=True,
+    )
+    matches = response.get("matches", []) if isinstance(response, dict) else []
+    docs = []
+    for match in matches:
+        metadata = dict(match.get("metadata", {}) or {})
+        text = metadata.pop("text", "")
+        docs.append({"text": text, "metadata": metadata})
+    return docs
 
 
 # ── Helper functions ───────────────────────────────────────────────────────────
@@ -154,12 +185,12 @@ def fetch_trends(keywords: list[str]) -> list[str]:
         return keywords
 
 
-def format_docs(docs: list[Document]) -> str:
+def format_docs(docs: list[dict]) -> str:
     return "\n".join(
-        f"- {d.metadata.get('prod_name', '?')} "
-        f"({d.metadata.get('product_type_name', '?')}, "
-        f"{d.metadata.get('colour_group_name', '?')}) "
-        f"— {d.metadata.get('garment_group_name', '?')}"
+        f"- {d['metadata'].get('prod_name', '?')} "
+        f"({d['metadata'].get('product_type_name', '?')}, "
+        f"{d['metadata'].get('colour_group_name', '?')}) "
+        f"— {d['metadata'].get('garment_group_name', '?')}"
         for d in docs
     )
 
@@ -285,7 +316,7 @@ with st.sidebar:
 
     st.markdown("---")
     st.caption("Get a free Groq API key at console.groq.com")
-    st.caption("Make sure you ran `python ingest.py` first to populate ChromaDB.")
+    st.caption("Make sure your Pinecone index is populated before generating results.")
 
 
 # ── Main UI ────────────────────────────────────────────────────────────────────
@@ -349,17 +380,15 @@ if generate:
     with col3:
         with st.spinner("Searching inventory..."):
             try:
-                vectorstore   = get_vectorstore()
-                retriever     = get_retriever(vectorstore)
-                rag_query     = f"{weather['description']} {occasion} {gender} {' '.join(trends[:3])}"
-                docs          = retriever.invoke(rag_query)
+                rag_query = f"{weather['description']} {occasion} {gender} {' '.join(trends[:3])}"
+                docs = search_pinecone(rag_query)
                 inventory_str = format_docs(docs)
             except Exception as e:
-                st.error(f"ChromaDB error: {e}\n\nDid you run `python ingest.py`?")
+                st.error(f"Pinecone retrieval error: {e}\n\nCheck your Pinecone API key and index configuration.")
                 st.stop()
 
         pills = "".join(
-            f'<span class="pill">{d.metadata.get("prod_name","?")} · {d.metadata.get("colour_group_name","?")}</span>'
+            f'<span class="pill">{d["metadata"].get("prod_name","?")} · {d["metadata"].get("colour_group_name","?")}</span>'
             for d in docs
         )
         st.markdown(
@@ -406,7 +435,7 @@ else:
             <p>Fill in your API keys and city in the sidebar, then hit <b>Generate Layout Guide</b>.</p>
             <br>
             <p style="font-size:0.85rem; opacity:0.6">
-                Powered by Groq (Llama 3.1) · OpenWeatherMap · Google Trends · LangChain · ChromaDB · Langfuse
+                Powered by Groq (Llama 3.1) · OpenWeatherMap · Google Trends · Pinecone · Langfuse
             </p>
         </div>
         """,
